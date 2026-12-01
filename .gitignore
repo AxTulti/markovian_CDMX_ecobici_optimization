@@ -229,3 +229,5 @@ data/*
 # OSRM / OpenStreetMap extracts (too large for GitHub)
 *.osm.pbf
 df_last_two_months.csv
+Birth_and_Death/pdf/*
+Birth_and_Death/reports/*
