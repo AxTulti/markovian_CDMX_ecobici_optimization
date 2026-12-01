@@ -808,6 +808,143 @@ def losses_by_start_stock(rates, daytype, C, start_h=5.0, end_h=24.0,
     return out
 
 
+def van_loan_losses(rates, daytype, C, start_h=5.0, end_h=24.0, trucks=None):
+    """Exact expected daily losses for every starting stock n0 (rows) at start_h.
+    trucks: list of truck events (spec B.5) or None for rider-only."""
+    bm = rates.attrs["bin_minutes"]
+    lam, mu = bin_rates(rates, daytype)
+    jumps = trucks_at(trucks, daytype)
+    K, D = C + 1, bm / 60
+    Phi = np.eye(K)
+    acc = {k: np.zeros(K) for k in ("lost_pickups", "lost_returns", "hours_empty", "hours_full")}
+    for b in range(int(round(start_h * 60 / bm)), int(round(end_h * 60 / bm))):
+        M = np.zeros((2 * K, 2 * K))
+        M[:K, :K] = generator(lam[b], mu[b], C)
+        M[:K, K:] = np.eye(K)
+        E = expm(M * D)
+        PF = Phi @ E[:K, K:]
+        acc["lost_pickups"] += mu[b] * PF[:, 0]
+        acc["lost_returns"] += lam[b] * PF[:, C]
+        acc["hours_empty"] += PF[:, 0]
+        acc["hours_full"] += PF[:, C]
+        Phi = Phi @ E[:K, :K]
+        for T in jumps.get(b + 1, []):        # trucks at the edge after bin b
+            Phi = Phi @ T
+    out = pd.DataFrame(acc)
+    out.index.name = "n0"
+    out["lost_total"] = out.lost_pickups + out.lost_returns
+    return out
+
+
+def simulate_day(rates, daytype, C, n0, start_h=5.0, end_h=24.0, trucks=None, seed=None, grid=None):
+    """One simulated day with latent demand; returns per-day statistics (dict).
+    If `grid` (sorted array of hours in [start_h, end_h]) is given, also includes
+    'path': N(t) evaluated at each point in `grid`."""
+    rng = np.random.default_rng(seed)
+    rng_truck = np.random.default_rng(None if seed is None else seed + 10**6)
+    bm = rates.attrs["bin_minutes"]
+    lam, mu = bin_rates(rates, daytype)
+    evs = sorted([e for e in (trucks or []) if e and e["daytype"] == daytype], key=lambda e: e["tau_h"])
+    t, n = start_h, int(n0)
+    s = dict(lost_pickups=0, lost_returns=0, pickups=0, returns=0, hours_empty=0.0, hours_full=0.0,
+             empty_episodes=int(n == 0), first_empty_h=(start_h if n == 0 else np.nan), n_end=None,
+             truck_bikes_in=0, truck_bikes_out=0)
+    if grid is not None:
+        grid_arr = np.asarray(grid, float)
+        path = np.empty(len(grid_arr), dtype=int)
+        gi, ng = 0, len(grid_arr)
+    else:
+        grid_arr, path, gi, ng = None, None, 0, 0
+
+    def spend(dt, t_next):
+        nonlocal gi
+        while gi < ng and grid_arr[gi] < t_next:
+            path[gi] = n
+            gi += 1
+        if n == 0:
+            s["hours_empty"] += dt
+        if n == C:
+            s["hours_full"] += dt
+
+    while t < end_h - 1e-12:
+        b = int(t * 60 // bm)
+        t_edge = min((b + 1) * bm / 60, end_h)
+        a = lam[b] + mu[b]
+        dt = rng.exponential(1 / a) if a > 0 else np.inf
+        if t + dt >= t_edge:                       # no request before the edge
+            spend(t_edge - t, t_edge)
+            t = t_edge
+            e_idx = int(round(t * 60 / bm))
+            if abs(t * 60 / bm - e_idx) < 1e-9:
+                for ev in evs:
+                    if ev["edge"] == e_idx and rng_truck.random() < ev["p_visit"]:
+                        k = int(rng_truck.choice(ev["sizes"], p=ev["probs"]))
+                        old = n
+                        n = min(n + k, C) if ev["direction"] > 0 else max(n - k, 0)
+                        s["truck_bikes_in" if ev["direction"] > 0 else "truck_bikes_out"] += abs(n - old)
+                        if n == 0 and old > 0:
+                            s["empty_episodes"] += 1
+                            if np.isnan(s["first_empty_h"]):
+                                s["first_empty_h"] = t
+            continue
+        spend(dt, t + dt)
+        t += dt
+        if rng.random() < lam[b] / a:              # return request
+            if n < C:
+                n += 1
+                s["returns"] += 1
+            else:
+                s["lost_returns"] += 1
+        else:                                      # pickup request
+            if n > 0:
+                n -= 1
+                s["pickups"] += 1
+                if n == 0:
+                    s["empty_episodes"] += 1
+                    if np.isnan(s["first_empty_h"]):
+                        s["first_empty_h"] = t
+            else:
+                s["lost_pickups"] += 1
+    while gi < ng:
+        path[gi] = n
+        gi += 1
+    s["n_end"] = n
+    s["lost_total"] = s["lost_pickups"] + s["lost_returns"]
+    if path is not None:
+        s["path"] = path
+    return s
+
+
+def monte_carlo(rates, daytype, C, n0, R=1000, start_h=5.0, end_h=24.0, trucks=None, seed_base=12345):
+    """R simulated days -> DataFrame, one row per day (seed_base + r: common random numbers)."""
+    return pd.DataFrame([simulate_day(rates, daytype, C, n0, start_h, end_h, trucks, seed_base + r)
+                         for r in range(R)])
+
+
+def monte_carlo_paths(rates, daytype, C, n0, grid, R=1000, start_h=5.0, end_h=24.0,
+                      trucks=None, seed_base=12345):
+    """R simulated trajectories N(t) evaluated at `grid` hours; returns (R, len(grid)) array."""
+    grid = np.asarray(grid, float)
+    return np.vstack([
+        simulate_day(rates, daytype, C, n0, start_h, end_h, trucks, seed_base + r, grid=grid)["path"]
+        for r in range(R)
+    ])
+
+
+def mc_summary(sim, vl_row=None, cols=("lost_pickups", "lost_returns", "lost_total", "hours_empty", "hours_full")):
+    """Mean, SE, SD, quantiles; z-score vs Van Loan if vl_row (a row of van_loan_losses) is given."""
+    rows = {}
+    for c in cols:
+        x = sim[c].astype(float)
+        r = {"mean": x.mean(), "se": x.std(ddof=1) / np.sqrt(len(x)), "sd": x.std(ddof=1),
+             "q10": x.quantile(.1), "q50": x.quantile(.5), "q90": x.quantile(.9)}
+        if vl_row is not None and c in vl_row:
+            r["van_loan"] = vl_row[c]
+            r["z"] = (r["mean"] - vl_row[c]) / r["se"]
+        rows[c] = r
+    return pd.DataFrame(rows).T
+
+
 def simulate_ctmc(rates, daytype, C, n0, start_h=0.0, end_h=24.0, rng=None,
                   trucks=None, truck=None):
     """Gillespie simulation with piecewise-constant rates (for Monte Carlo checks).
